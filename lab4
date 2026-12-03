@@ -1,0 +1,60 @@
+Лаба 4
+#include <avr/io.h>
+#include <avr/interrupt.h>
+#include <util/delay.h>
+
+#define STEP_PORT PORTC
+#define STEP_DDR  DDRC
+#define STEP_MASK 0x0F
+
+static const uint8_t half_step_seq[8] = {0x01, 0x03, 0x02, 0x06, 0x04, 0x0C, 0x08, 0x09};
+
+volatile uint8_t step_idx = 0;
+volatile uint16_t step_delay_ms = 25;
+
+static inline void update_ocr1a(uint16_t delay_ms) {
+    uint32_t ticks = (uint32_t)delay_ms * (F_CPU / 64UL / 1000UL);
+    if (ticks == 0) ticks = 1;
+    if (ticks > 65535UL) ticks = 65535UL;
+    OCR1A = (uint16_t)(ticks - 1);
+}
+
+ISR(TIMER1_COMPA_vect) {
+    step_idx = (step_idx + 1) & 0x07;
+    STEP_PORT = (STEP_PORT & ~STEP_MASK) | half_step_seq[step_idx];
+    update_ocr1a(step_delay_ms);
+}
+
+void stepper_init(uint16_t init_delay_ms) {
+    step_delay_ms = init_delay_ms;
+    STEP_DDR |= STEP_MASK;
+    STEP_PORT = (STEP_PORT & ~STEP_MASK) | half_step_seq[0];
+
+    TCCR1A = 0;
+    TCCR1B = (1 << WGM12) | (1 << CS11) | (1 << CS10);
+    update_ocr1a(step_delay_ms);
+    TIMSK |= (1 << OCIE1A);
+    sei();
+}
+
+void speed_line(uint16_t start_delay_ms, uint16_t end_delay_ms, uint16_t points, uint16_t point_time_ms) {
+    for (uint16_t i = 0; i <= points; i++) {
+        int32_t diff = (int32_t)end_delay_ms - (int32_t)start_delay_ms;
+        uint16_t cur = (uint16_t)((int32_t)start_delay_ms + (diff * (int32_t)i) / (int32_t)points);
+        cli();
+        step_delay_ms = cur;
+        sei();
+        for (uint16_t ms = 0; ms < point_time_ms; ms++) {
+            _delay_ms(1);
+        }
+    }
+}
+
+int main(void) {
+    stepper_init(25);
+
+    while (1) {
+        speed_line(25, 4, 100, 20);
+        speed_line(4, 25, 100, 20);
+    }
+}
