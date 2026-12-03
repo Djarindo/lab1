@@ -1,0 +1,204 @@
+#define F_CPU 11059200UL
+
+#include <avr/io.h>
+#include <avr/interrupt.h>
+#include <util/delay.h>
+
+#define MAX_SPEED 100
+#define MOTOR_MASK 0x0F
+
+// Коды двухфазного полношагового режима
+const uint8_t stepCodes[4] = {
+    0x03, 0x06, 0x0C, 0x09
+};
+
+// Текущий номер шага
+volatile uint8_t stepIndex = 0;
+
+// Направление вращения:
+// 1 - прямое, -1 - обратное
+volatile int8_t direction = 1;
+
+// Инициализация порта двигателя
+void portsInit(void) {
+    // PC0...PC3 - выходы
+    DDRC |= MOTOR_MASK;
+
+    // Начальное положение двигателя
+    PORTC = (PORTC & ~MOTOR_MASK)
+          | stepCodes[0];
+}
+
+// Инициализация Timer1
+void timer1Init(void) {
+    // Отключение ШИМ
+    TCCR1A = 0;
+
+    // Режим CTC, таймер остановлен
+    TCCR1B = (1 << WGM12);
+
+    // Обнуление счётчика
+    TCNT1 = 0;
+
+    // Начальное значение сравнения
+    OCR1A = 51839;
+
+    // Сброс флага совпадения
+    TIFR = (1 << OCF1A);
+
+    // Запрещение прерывания
+    TIMSK &= ~(1 << OCIE1A);
+}
+
+// Установка скорости двигателя в об/мин
+void setSpeed(int16_t rpm) {
+
+    // Ограничение максимальной скорости
+    if (rpm > MAX_SPEED)
+        rpm = MAX_SPEED;
+
+    if (rpm < -MAX_SPEED)
+        rpm = -MAX_SPEED;
+
+    // При нулевой скорости останавливаем таймер
+    if (rpm == 0) {
+        cli();
+
+        TCCR1B = (1 << WGM12);
+        TIMSK &= ~(1 << OCIE1A);
+
+        TCNT1 = 0;
+        TIFR = (1 << OCF1A);
+
+        sei();
+        return;
+    }
+
+    // Определение модуля скорости
+    uint16_t speed;
+
+    if (rpm < 0)
+        speed = -rpm;
+    else
+        speed = rpm;
+
+    // Расчёт значения регистра сравнения
+    uint16_t compare =
+        (51840UL + speed / 2) / speed - 1;
+
+    // Атомарное изменение настроек таймера
+    cli();
+
+    uint8_t running = TIMSK & (1 << OCIE1A);
+
+    // Временно останавливаем счёт
+    TCCR1B = (1 << WGM12);
+
+    // Определение направления вращения
+    if (rpm > 0)
+        direction = 1;
+    else
+        direction = -1;
+
+    // Если таймер был остановлен
+    if (!running) {
+        TCNT1 = 0;
+        TIFR = (1 << OCF1A);
+    }
+    // Не допускаем пропуска совпадения
+    else if (TCNT1 >= compare) {
+        TCNT1 = compare - 2;
+    }
+
+    OCR1A = compare;
+
+    // Разрешение прерывания по совпадению
+    TIMSK |= (1 << OCIE1A);
+
+    // Запуск Timer1, предделитель 64
+    TCCR1B = (1 << WGM12)
+           | (1 << CS11)
+           | (1 << CS10);
+
+    sei();
+}
+
+// Обработчик прерывания Timer1
+ISR(TIMER1_COMPA_vect) {
+
+    // Прямое направление вращения
+    if (direction == 1) {
+        stepIndex++;
+
+        if (stepIndex >= 4)
+            stepIndex = 0;
+    }
+
+    // Обратное направление вращения
+    else {
+        if (stepIndex == 0)
+            stepIndex = 3;
+        else
+            stepIndex--;
+    }
+
+    // Подача новой комбинации на обмотки
+    PORTC = (PORTC & ~MOTOR_MASK)
+          | stepCodes[stepIndex];
+}
+
+// Линейное изменение скорости
+// start - начальная скорость
+// end   - конечная скорость
+// time  - длительность участка в мс
+void rampSpeed(int16_t start,
+               int16_t end,
+               uint16_t time) {
+
+    // Скорость обновляется каждые 20 мс
+    uint16_t steps = time / 20;
+
+    if (steps == 0) {
+        setSpeed(end);
+        return;
+    }
+
+    for (uint16_t i = 1; i <= steps; i++) {
+
+        _delay_ms(20);
+
+        int16_t rpm = start +
+            (int32_t)(end - start) * i / steps;
+
+        setSpeed(rpm);
+    }
+}
+
+int main(void) {
+
+    portsInit();
+    timer1Init();
+
+    // Глобальное разрешение прерываний
+    sei();
+
+    setSpeed(0);
+
+    while (1) {
+
+        // Участок 1: разгон от 0 до 100
+        rampSpeed(0, MAX_SPEED, 2000);
+
+        // Участок 2: торможение до 0
+        rampSpeed(MAX_SPEED, 0, 2000);
+
+        // Участок 3: повторный разгон
+        rampSpeed(0, MAX_SPEED, 2000);
+
+        // Участок 4: торможение и реверс
+        rampSpeed(MAX_SPEED, -MAX_SPEED, 4000);
+
+        // Участок 5: торможение до 0
+        rampSpeed(-MAX_SPEED, 0, 2000);
+    }
+}
