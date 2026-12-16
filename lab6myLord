@@ -1,0 +1,86 @@
+
+// ADC3 -> красный ... фиолетовый и тон 100 ... 1000 Гц.
+
+#define F_CPU 11059200UL
+
+#include <avr/io.h>
+#include <stdint.h>
+#include <util/delay.h>
+
+static void adcInit(void) {
+    DDRF &= ~(1 << PF3);
+    PORTF &= ~(1 << PF3);   // Без подтяжки
+    ADMUX = (1 << REFS0) | 3;  // AVCC, ADLAR=0, вход ADC3
+    // Частота АЦП = 11059200 / 64 = 172800 Гц
+    ADCSRA = (1 << ADEN) | (1 << ADPS2) | (1 << ADPS1);
+}
+
+static uint16_t adcRead(void) {
+    ADCSRA |= (1 << ADSC);
+    while (ADCSRA & (1 << ADSC)) {}
+    // Сначала младший байт, затем старший.
+    uint8_t low = ADCL;
+    uint8_t high = ADCH;
+    return ((uint16_t)high << 8) | low;
+}
+
+static void rgbInit(void) {
+    DDRE |= (1 << PE3) | (1 << PE4) | (1 << PE5);
+    TCCR3B = 0;
+    TCCR3A = 0;
+    TCNT3 = 0;
+    OCR3A = 0;      // PE3: синий
+    OCR3B = 0;      // PE4: зелёный
+    OCR3C = 1023;   // PE5: красный
+    // Режим 3: 10-битный ШИМ с фазовой коррекцией, TOP=1023.
+    TCCR3A = (1 << COM3A1) | (1 << COM3B1) | (1 << COM3C1)
+           | (1 << WGM31) | (1 << WGM30);
+    TCCR3B = (1 << CS31);  // Делитель 8
+}
+
+static uint16_t toneHz(uint16_t adc) {
+    return 100U + (900UL * adc + 511UL) / 1023UL;
+}
+
+// Timer0: CTC, при каждом совпадении меняем состояние OC0.
+// Делитель выбираем так, чтобы OCR0 помещался в 8 бит.
+static void setTone(uint16_t hz) {
+    uint16_t divider;
+    uint8_t cs;
+    if (hz < 169) {
+        divider = 256;
+        cs = (1 << CS02) | (1 << CS01);
+    } else if (hz < 338) {
+        divider = 128;
+        cs = (1 << CS02) | (1 << CS00);
+    } else if (hz < 675) {
+        divider = 64;
+        cs = (1 << CS02);
+    } else {
+        divider = 32;
+        cs = (1 << CS01) | (1 << CS00);
+    }
+    uint32_t denominator = 2UL * divider * hz;
+    uint8_t top = (F_CPU + denominator / 2) / denominator - 1;
+    const uint8_t mode = (1 << WGM01) | (1 << COM00);
+    if (TCCR0 == (mode | cs) && OCR0 == top) return;
+    TCCR0 = mode;  // Остановить счёт на время обновления
+    TCNT0 = 0;
+    OCR0 = top;
+    TCCR0 = mode | cs;
+}
+
+int main(void) {
+    adcInit();
+    rgbInit();
+    DDRB |= (1 << PB4);  // Звуковой излучатель OC0
+    adcRead();           // Первое измерение пропускаем
+    for (;;) {
+        uint16_t sum = 0;
+        for (uint8_t i = 0; i < 8; ++i) sum += adcRead();
+        uint16_t adc = (sum + 4U) / 8U;
+        OCR3A = adc;
+        setTone(toneHz(adc));
+        _delay_ms(15);
+    }
+}
