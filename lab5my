@@ -1,0 +1,154 @@
+// МПУСУ. ЛР 5, вариант 7. ATmega128A, ЖКИ 16x2, клавиатура 4x3.
+#ifndef F_CPU
+#define F_CPU 11059200UL
+#endif
+#include <avr/io.h>
+#include <util/delay.h>
+#include <stdint.h>
+#include <stdio.h>
+
+#define RS (1u << PD7)
+#define EN (1u << PD6)
+#define COLS 0x07
+#define ROWS 0x0F
+
+// RS=0 для команды, RS=1 для символа. Запись по спаду E.
+static void lcdWrite(uint8_t data, uint8_t rs) {
+    if (rs) PORTD |= RS;
+    else PORTD &= ~RS;
+    PORTC = data;
+    _delay_us(1);
+    PORTD |= EN;
+    _delay_us(5);
+    PORTD &= ~EN;
+    if (rs) _delay_us(60);
+    else _delay_ms(5);
+}
+
+static void lcdCmd(uint8_t cmd) {
+    lcdWrite(cmd, 0);
+}
+
+static void lcdInit(void) {
+    PORTD &= ~(EN | RS | COLS);
+    DDRD |= EN | RS | COLS;
+    DDRC = 0xFF;
+    DDRA &= ~ROWS;
+    PORTA &= ~ROWS; // Внешние резисторы стенда, без внутренних подтяжек
+    _delay_ms(100);
+    lcdCmd(0x30);
+    lcdCmd(0x30);
+    lcdCmd(0x30);
+    lcdCmd(0x38);
+    lcdCmd(0x0E);
+    lcdCmd(0x06);
+    lcdCmd(0x01);
+}
+
+// Дополняем строку пробелами, чтобы стереть остатки старого текста.
+static void lcdLine(uint8_t row, const char *s) {
+    lcdCmd(row ? 0xC0 : 0x80);
+    for (uint8_t i = 0; i < 16; ++i)
+        lcdWrite(*s ? *s++ : ' ', 1);
+}
+
+// Рис. 3.26. Столбцы слева направо: PD2, PD1, PD0.
+static char scanKey(void) {
+    static const char keys[4][3] = {
+        {'1','2','3'}, {'4','5','6'},
+        {'7','8','9'}, {'*','0','#'}
+    };
+    for (uint8_t col = 0; col < 3; ++col) {
+        PORTD = (PORTD & ~COLS) | (4u >> col);
+        _delay_us(10);
+        uint8_t rows = PINA & ROWS;
+        if (rows) {
+            PORTD &= ~COLS;
+            for (uint8_t r = 0; r < 4; ++r)
+                if (rows == (1u << r)) return keys[r][col];
+            return 0;
+        }
+    }
+    PORTD &= ~COLS;
+    return 0;
+}
+
+// Одна выдача на нажатие. Проверяем и нажатие, и отпускание.
+static char readKey(void) {
+    for (;;) {
+        char k = scanKey();
+        if (!k) continue;
+        _delay_ms(20);
+        if (scanKey() != k) continue;
+        do {
+            while (scanKey()) {}
+            _delay_ms(20);
+        } while (scanKey());
+        return k;
+    }
+}
+
+enum State { FIRST, SECOND, DONE };
+static enum State state;
+static int32_t a, b;
+static uint8_t digits, negative;
+
+static void resetCalc(void) {
+    a = b = 0;
+    state = FIRST;
+    digits = negative = 0;
+    lcdLine(0, "Enter A");
+    lcdLine(1, "* divide  # =");
+}
+
+// До 6 цифр на операнд. Звёздочка перед первой цифрой меняет знак.
+static void processKey(char k) {
+    char buf[17];
+    if (state == DONE) {
+        resetCalc();
+        if (k == '#') return;
+    }
+    int32_t *value = state == FIRST ? &a : &b;
+    if (k >= '0' && k <= '9') {
+        if (digits == 6) {
+            lcdLine(1, "Max 6 digits");
+            state = DONE;
+            return;
+        }
+        int8_t d = k - '0';
+        *value = *value * 10 + (negative ? -d : d);
+        ++digits;
+    } else if (k == '*' && !digits) {
+        negative ^= 1;
+    } else if (k == '*' && state == FIRST) {
+        state = SECOND;
+        digits = negative = 0;
+    } else if (k == '#' && state == SECOND && digits) {
+        if (b == 0) lcdLine(1, "Error: div by 0");
+        else {
+            snprintf(buf, sizeof buf, "= %ld", (long)(a / b));
+            lcdLine(1, buf);
+        }
+        state = DONE;
+        return;
+    } else {
+        if (k == '#') resetCalc();
+        return;
+    }
+
+    char number[9];
+    if (!digits) snprintf(number, sizeof number, "%s", negative ? "-" : "");
+    else snprintf(number, sizeof number, "%ld", (long)*value);
+    if (state == FIRST) lcdLine(0, number);
+    else {
+        snprintf(buf, sizeof buf, "%ld/%s", (long)a, number);
+        lcdLine(0, buf);
+    }
+    lcdLine(1, state == FIRST ? "* divide" : "# result");
+}
+
+int main(void) {
+    lcdInit();
+    resetCalc();
+    for (;;) processKey(readKey());
+}
