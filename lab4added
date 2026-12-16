@@ -1,0 +1,142 @@
+#define F_CPU 11059200UL
+
+#include <avr/io.h>
+#include <avr/interrupt.h>
+#include <util/delay.h>
+#include <stdint.h>
+
+// Частота прерываний таймера
+#define TIMER_FREQ 1200
+
+// Максимальная скорость в шагах в секунду
+#define MAX_SPEED 300
+
+// Продолжительность одного участка графика
+#define SEGMENT_TIME 2000
+
+// Таблица коммутации обмоток
+const uint8_t phases[4] = {
+    0x03,
+    0x06,
+    0x0C,
+    0x09
+};
+
+// Текущая скорость двигателя
+volatile int16_t speed = 0;
+
+// Номер текущей комбинации обмоток
+uint8_t step = 0;
+
+// Накопитель для формирования шагов
+uint16_t accumulator = 0;
+
+
+// Настройка порта двигателя
+void motorInit(void) {
+    DDRC |= 0x0F;
+
+    PORTC = (PORTC & 0xF0) | phases[0];
+}
+
+
+// Настройка таймера 1
+void timer1Init(void) {
+    TCCR1A = 0;
+    TCCR1B = 0;
+
+    TCNT1 = 0;
+
+    OCR1A = 1151;
+
+    TIFR = (1 << OCF1A);
+
+    TIMSK |= (1 << OCIE1A);
+
+    TCCR1B = (1 << WGM12) | (1 << CS11);
+}
+
+
+// Обработчик прерывания таймера
+ISR(TIMER1_COMPA_vect) {
+    int16_t currentSpeed = speed;
+
+    if (currentSpeed == 0) {
+        accumulator = 0;
+        return;
+    }
+
+    if (currentSpeed > 0) {
+        accumulator += currentSpeed;
+    } else {
+        accumulator += -currentSpeed;
+    }
+
+    if (accumulator >= TIMER_FREQ) {
+
+        accumulator -= TIMER_FREQ;
+
+        // Определение направления вращения
+        if (currentSpeed > 0) {
+            step = (step + 1) % 4;
+        } else {
+            step = (step + 3) % 4;
+        }
+
+        // Переключение обмоток
+        PORTC = (PORTC & 0xF0) | phases[step];
+    }
+}
+
+
+// Безопасное изменение скорости
+void setSpeed(int16_t value) {
+    uint8_t oldSREG = SREG;
+
+    cli();
+
+    speed = value;
+
+    SREG = oldSREG;
+}
+
+
+// Линейное изменение скорости
+void line(int16_t startSpeed, int16_t endSpeed, uint16_t duration) {
+    for (uint16_t i = 0; i < duration; i++) 
+    {
+        int16_t newSpeed = startSpeed + (int32_t)(endSpeed - startSpeed) * i / duration;
+        setSpeed(newSpeed);
+        _delay_ms(1);
+    }
+    setSpeed(endSpeed);
+}
+
+int main(void) {
+
+    motorInit();
+    timer1Init();
+
+    sei();
+
+    while (1) {
+
+        // Первый разгон
+        line(0, MAX_SPEED, SEGMENT_TIME);
+
+        // Первое торможение
+        line(MAX_SPEED, 0, SEGMENT_TIME);
+
+        // Второй разгон
+        line(0, MAX_SPEED, SEGMENT_TIME);
+
+        // Второе торможение
+        line(MAX_SPEED, 0, SEGMENT_TIME);
+
+        // Разгон в обратную сторону
+        line(0, -MAX_SPEED, SEGMENT_TIME);
+
+        // Торможение
+        line(-MAX_SPEED, 0, SEGMENT_TIME);
+    }
+}
