@@ -1,0 +1,137 @@
+/*
+ * Плавное переливание RGB-светодиода по цветовому кругу (HSV, S = V = 1).
+ * Скорость переливания задаёт ползунковый потенциометр на ADC3 (PF3).
+ * МК ATmega128A, F_CPU = 11,0592 МГц.
+ *
+ * Подключение (как на стенде, см. ЛР № 6 методички):
+ *   PE3 (OC3A) - синий  (B)
+ *   PE4 (OC3B) - зелёный (G)
+ *   PE5 (OC3C) - красный (R)
+ *   потенциометр: средний вывод -> ADC3 (PF3), крайние -> AVCC и GND.
+ *   Светодиод включается логической 1 (общий катод) -> ШИМ неинвертирующий.
+ *   Для светодиода с общим анодом добавьте в TCCR3A биты COM3A0, COM3B0, COM3C0
+ *   (инвертирующий режим).
+ *
+ * Timer3: Fast PWM 8 бит, предделитель 8 -> частота ШИМ 5,4 кГц.
+ * Timer0: переполнение с частотой 675 Гц - шаг фазы цвета и пересчёт OCR3x.
+ * В главном цикле читается АЦП и плавно (фильтром 1-го порядка)
+ * пересчитывается скорость, поэтому рывков при вращении ручки нет.
+ */
+#ifndef F_CPU                   // в VSCODE частоту задаёт AVR Helper
+#define F_CPU 11059200UL
+#endif
+#include <avr/io.h>
+#include <avr/interrupt.h>
+#include <util/delay.h>
+#include <stdint.h>
+
+// ---- Выводы (при необходимости поправьте под свою схему) ----
+#define LED_DDR     DDRE
+#define LED_B_PIN   PE3          // OC3A
+#define LED_G_PIN   PE4          // OC3B
+#define LED_R_PIN   PE5          // OC3C
+#define ADC_CHANNEL 3            // ADC3 (PF3)
+
+#define OCR_B  OCR3A
+#define OCR_G  OCR3B
+#define OCR_R  OCR3C
+
+// ---- Скорость переливания ----
+// Частота тика Timer0: 11059200 / 64 / 256 = 675 Гц.
+// Полный круг = 2^32 единиц фазы, шаг = 2^32 / (675 * T).
+#define STEP_MIN  106000UL       // T = 60 с на полный круг (ручка внизу)
+#define STEP_MAX  4240000UL      // T = 1,5 с на полный круг (ручка вверху)
+
+#define SECTOR    10923UL        // 65536 / 6 - ширина сектора цветового круга
+
+volatile uint32_t phase = 0;                 // текущая фаза (оттенок)
+volatile uint32_t phaseStep = STEP_MIN;      // приращение фазы за тик
+
+//[]----------------------------------------------------[]
+//| Оттенок h (0...65535) -> яркости R, G, B (0...255)   |
+//[]----------------------------------------------------[]
+static void hueToRgb(uint16_t h, uint8_t *r, uint8_t *g, uint8_t *b) {
+    uint8_t sector = h / SECTOR;                       // 0...5
+    uint8_t rise = ((uint32_t)(h % SECTOR) * 255UL) / SECTOR;
+    uint8_t fall = 255 - rise;
+
+    switch (sector) {
+        case 0:  *r = 255;  *g = rise;  *b = 0;    break;  // красный -> жёлтый
+        case 1:  *r = fall; *g = 255;   *b = 0;    break;  // жёлтый -> зелёный
+        case 2:  *r = 0;    *g = 255;   *b = rise; break;  // зелёный -> голубой
+        case 3:  *r = 0;    *g = fall;  *b = 255;  break;  // голубой -> синий
+        case 4:  *r = rise; *g = 0;     *b = 255;  break;  // синий -> фиолетовый
+        default: *r = 255;  *g = 0;     *b = fall; break;  // фиолетовый -> красный
+    }
+}
+
+//[]----------------------------------------------------[]
+//| Timer3: Fast PWM 8 бит, три неинвертирующих канала   |
+//[]----------------------------------------------------[]
+static void pwmInit(void) {
+    LED_DDR |= (1 << LED_B_PIN) | (1 << LED_G_PIN) | (1 << LED_R_PIN);
+    TCCR3A = (1 << COM3A1) | (1 << COM3B1) | (1 << COM3C1) | (1 << WGM30);
+    TCCR3B = (1 << WGM32) | (1 << CS31);               // clk/8
+    OCR_R = OCR_G = OCR_B = 0;
+}
+
+//[]----------------------------------------------------[]
+//| Timer0: тик 675 Гц для обновления цвета              |
+//[]----------------------------------------------------[]
+static void colorTimerInit(void) {
+    TCCR0 = (1 << CS02);                               // clk/64
+    TIMSK |= (1 << TOIE0);
+}
+
+//[]----------------------------------------------------[]
+//| АЦП: AVCC, правое выравнивание, clk/128, 10 бит      |
+//[]----------------------------------------------------[]
+static void adcInit(void) {
+    ADMUX  = (1 << REFS0) | ADC_CHANNEL;
+    ADCSRA = (1 << ADEN) | (1 << ADPS2) | (1 << ADPS1) | (1 << ADPS0);
+}
+
+static uint16_t adcRead(void) {
+    ADCSRA |= (1 << ADSC);                             // старт преобразования
+    while (ADCSRA & (1 << ADSC));                      // ждём окончания
+    return ADC;                                        // 0...1023
+}
+
+//[]----------------------------------------------------[]
+//| ISR Timer0: сдвиг фазы и обновление ШИМ              |
+//[]----------------------------------------------------[]
+ISR(TIMER0_OVF_vect) {
+    uint8_t r, g, b;
+
+    phase += phaseStep;
+    hueToRgb((uint16_t)(phase >> 16), &r, &g, &b);
+    OCR_R = r;
+    OCR_G = g;
+    OCR_B = b;
+}
+
+int main(void) {
+    int32_t stepFilt = STEP_MIN;                       // сглаженная скорость
+
+    pwmInit();
+    adcInit();
+    colorTimerInit();
+    sei();
+
+    while (1) {
+        uint16_t adc = adcRead();
+
+        // ручка 0...1023 -> скорость STEP_MIN...STEP_MAX (линейно)
+        int32_t target = STEP_MIN +
+            (int32_t)(((STEP_MAX - STEP_MIN) * (uint32_t)adc) / 1023UL);
+
+        // плавное приближение к целевой скорости (постоянная времени ~0,3 с)
+        stepFilt += (target - stepFilt) / 32;
+
+        cli();                                         // атомарная запись 32 бит
+        phaseStep = (uint32_t)stepFilt;
+        sei();
+
+        _delay_ms(10);
+    }
+}
