@@ -1,0 +1,173 @@
+#define F_CPU 11059200UL
+#include <avr/io.h>
+#include <avr/interrupt.h>
+#include <util/delay.h>
+
+#define LCD_RS 7
+#define LCD_E 6
+
+const char keyMap[4][3] = {
+    {'1', '2', '3'},
+    {'4', '5', '6'},
+    {'7', '8', '9'},
+    {'*', '0', '#'}
+};
+
+volatile uint8_t charCount = 0;
+char prevKey = 0;
+
+// Запись команды или данных в ЖКИ
+void lcdWrite(uint8_t value, uint8_t rs)
+{
+    if (rs) PORTD |= (1 << LCD_RS);
+    else    PORTD &= ~(1 << LCD_RS);
+
+    PORTC = value;
+    PORTD |= (1 << LCD_E);
+    _delay_us(5);
+    PORTD &= ~(1 << LCD_E);
+
+    if (rs) _delay_us(100);
+    else    _delay_ms(2);
+}
+
+void lcdCmd(uint8_t cmd)
+{
+    lcdWrite(cmd, 0);
+}
+
+void lcdData(uint8_t ch)
+{
+    lcdWrite(ch, 1);
+}
+
+// Инициализация дисплея
+void lcdInit(void)
+{
+    const uint8_t heart[8] = {
+        0x00, 0x0A, 0x1F, 0x1F,
+        0x1F, 0x0E, 0x04, 0x00
+    };
+
+    DDRC = 0xFF;
+    DDRD |= (1 << LCD_E) | (1 << LCD_RS);
+
+    _delay_ms(100);
+
+    lcdCmd(0x30);
+    _delay_ms(5);
+    lcdCmd(0x30);
+    lcdCmd(0x30);
+    lcdCmd(0x38);
+    lcdCmd(0x0E);
+    lcdCmd(0x06);
+    lcdCmd(0x01);
+
+    // Создание сердечка в CGRAM
+    lcdCmd(0x40);
+
+    for (uint8_t i = 0; i < 8; i++)
+        lcdData(heart[i]);
+
+    lcdCmd(0x80);
+}
+
+// Настройка клавиатуры
+void keypadInit(void)
+{
+    DDRA &= ~0x0F;
+    PORTA &= ~0x0F;
+
+    DDRD |= 0x03;
+    DDRD &= ~(1 << 2);
+    PORTD &= ~0x07;
+}
+
+// Вывод символа на дисплей
+void printKey(char key)
+{
+    if (charCount == 32) {
+        lcdCmd(0x01);
+        charCount = 0;
+    }
+
+    if (charCount == 16)
+        lcdCmd(0xC0);
+
+    // Вместо цифры 5 выводим сердечко
+    lcdData(key == '5' ? 0 : key);
+
+    charCount++;
+}
+
+// Внешнее прерывание — очистка экрана
+ISR(INT2_vect)
+{
+    lcdCmd(0x01);
+    charCount = 0;
+}
+
+// Прерывание таймера — опрос клавиатуры
+ISR(TIMER0_OVF_vect)
+{
+    char key = 0;
+
+    // Временно отключаем INT2
+    EIMSK &= ~(1 << INT2);
+    DDRD |= (1 << 2);
+
+    // Перебираем столбцы
+    for (uint8_t col = 0; col < 3 && !key; col++) {
+
+        PORTD = (PORTD & 0xF8) | (1 << (2 - col));
+        _delay_us(5);
+
+        uint8_t rows = PINA & 0x0F;
+
+        // Проверяем строки
+        for (uint8_t row = 0; row < 4; row++) {
+
+            if (rows & (1 << row)) {
+                key = keyMap[row][col];
+                break;
+            }
+        }
+    }
+
+    // Восстанавливаем внешнее прерывание
+    PORTD &= ~0x07;
+    DDRD &= ~(1 << 2);
+
+    _delay_us(5);
+
+    EIFR = (1 << INTF2);
+    EIMSK |= (1 << INT2);
+
+    // Выводим символ один раз при нажатии
+    if (key && !prevKey)
+        printKey(key);
+
+    prevKey = key;
+}
+
+int main(void)
+{
+    lcdInit();
+    keypadInit();
+
+    // Настройка внешнего прерывания INT2
+    EICRA |= (1 << ISC21) | (1 << ISC20);
+    EIFR = (1 << INTF2);
+    EIMSK |= (1 << INT2);
+
+    // Настройка таймера 0, делитель 1024
+    TCNT0 = 0;
+    TIFR = (1 << TOV0);
+    TIMSK |= (1 << TOIE0);
+    TCCR0 = (1 << CS02) | (1 << CS01) | (1 << CS00);
+
+    // Разрешение прерываний
+    sei();
+
+    while (1) {}
+}
