@@ -14,7 +14,7 @@ const char keyMap[4][3] = {
     {'*', '0', '#'}
 };
 
-volatile uint8_t charCount = 0;
+uint8_t charCount = 0;
 char prevKey = 0;
 uint8_t holdCount = 0;
 
@@ -33,8 +33,12 @@ void lcdWrite(uint8_t value, uint8_t rs)
     else    _delay_ms(2);
 }
 
-void lcdCmd(uint8_t cmd)  { lcdWrite(cmd, 0); }
-void lcdData(uint8_t ch)  { lcdWrite(ch, 1); }
+void lcdCmd(uint8_t cmd)  { 
+    lcdWrite(cmd, 0); 
+}
+void lcdData(uint8_t ch)  { 
+    lcdWrite(ch, 1); 
+}
 
 void lcdInit(void)
 {
@@ -88,8 +92,6 @@ void printKey(char key)
 // Внешнее прерывание — очистка экрана
 ISR(INT2_vect)
 {
-    lcdCmd(0x01);
-    charCount = 0;
 }
 
 // Прерывание таймера — опрос клавиатуры каждые 23,7 мс
