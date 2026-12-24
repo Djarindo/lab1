@@ -1,0 +1,150 @@
+#ifndef F_CPU
+#define F_CPU 11059200UL
+#endif
+
+#include <avr/io.h>
+#include <avr/interrupt.h>
+#include <util/delay.h>
+
+const char keys[4][3] = {
+    {'3', '2', '1'},
+    {'6', '5', '4'},
+    {'9', '8', '7'},
+    {'#', '0', '*'}
+};
+
+// Запись команды (rs = 0) или символа (rs = 1)
+void lcd(uint8_t data, uint8_t rs)
+{
+    if (rs) PORTD |= (1 << PD7);
+    else    PORTD &= ~(1 << PD7);
+
+    PORTC = data;
+    PORTD |= (1 << PD6);
+    _delay_us(5);
+    PORTD &= ~(1 << PD6);
+
+    _delay_us(100);
+    if (!rs && data == 0x01) _delay_ms(2);
+}
+
+void lcdInit(void)
+{
+    const uint8_t heart[8] = {
+        0b00000,
+        0b01010,
+        0b11111,
+        0b11111,
+        0b11111,
+        0b01110,
+        0b00100,
+        0b00000
+    };
+
+    DDRC = 0xFF;
+    DDRD |= (1 << PD6) | (1 << PD7);
+    PORTD &= ~((1 << PD6) | (1 << PD7));
+
+    _delay_ms(100);
+    lcd(0x30, 0);
+    _delay_ms(5);
+    lcd(0x30, 0);
+    lcd(0x30, 0);
+    lcd(0x38, 0);
+    lcd(0x0C, 0);
+    lcd(0x06, 0);
+    lcd(0x01, 0);
+
+    lcd(0x40, 0); // CGRAM: символ с кодом 0
+    for (uint8_t i = 0; i < 8; i++)
+        lcd(heart[i], 1);
+
+    lcd(0x80, 0); // Возврат в экранную память
+}
+
+char readKey(void)
+{
+    for (uint8_t row = 0; row < 4; row++) {
+        // Только проверяемая строка имеет уровень 0
+        PORTA = (PORTA & 0xF0) | (0x0F & ~(1 << row));
+        _delay_us(5);
+
+        for (uint8_t col = 0; col < 3; col++) {
+            if (!(PIND & (1 << col))) {
+                PORTA &= 0xF0;
+                return keys[row][col];
+            }
+        }
+    }
+
+    PORTA &= 0xF0;
+    return 0;
+}
+
+// Нажатие клавиши разрешает прерывание таймера
+void startScan(void)
+{
+    EIMSK &= ~0x07;
+    TCNT1 = 0;
+    TIFR = (1 << OCF1A);
+    TIMSK |= (1 << OCIE1A);
+}
+
+ISR(INT0_vect) { startScan(); }
+ISR(INT1_vect) { startScan(); }
+ISR(INT2_vect) { startScan(); }
+
+// Опрос клавиатуры каждые 20 мс
+ISR(TIMER1_COMPA_vect)
+{
+    static uint8_t pressed = 0;
+    static uint8_t pos = 0;
+    char key = readKey();
+
+    if (key) {
+        if (!pressed) {
+            if (pos == 32) {
+                lcd(0x01, 0);
+                pos = 0;
+            }
+            if (pos == 16) lcd(0xC0, 0);
+
+            lcd(key == '5' ? 0 : key, 1);
+            pos++;
+            pressed = 1;
+        }
+    } else {
+        pressed = 0;
+        TIMSK &= ~(1 << OCIE1A);
+        EIFR = 0x07;
+        EIMSK |= 0x07;
+    }
+}
+
+int main(void)
+{
+    lcdInit();
+
+    // Строки PA0-PA3: выходы, в покое 0
+    PORTA &= 0xF0;
+    DDRA |= 0x0F;
+
+    // Столбцы PD0-PD2: входы с подтяжкой к 1
+    DDRD &= ~0x07;
+    PORTD |= 0x07;
+
+    // Таймер 1: режим CTC, делитель 64, период 20 мс
+    TCCR1A = 0;
+    OCR1A = 3455;
+    TCCR1B = (1 << WGM12) | (1 << CS11) | (1 << CS10);
+
+    // INT0-INT2: прерывания по спадающему фронту
+    EICRA = (1 << ISC01) | (1 << ISC11) | (1 << ISC21);
+    EIFR = 0x07;
+    EIMSK = 0x07;
+
+    sei();
+
+    while (1) {
+    }
+}
