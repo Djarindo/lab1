@@ -1,4 +1,3 @@
-
 #define F_CPU 11059200UL
 
 #include <avr/io.h>
@@ -17,9 +16,9 @@ const char keyMap[4][3] = {
     {'#', '0', '*'}
 };
 
-uint8_t row = 3, col;
-uint8_t charCount, pressed, holdCnt, released, seen;
-char previous;
+volatile uint8_t row, col, charCount;
+char previous, pressed;
+uint8_t debounce, holdCnt;
 
 void lcdCmd(uint8_t cmd)
 {
@@ -46,31 +45,33 @@ void lcdInit(void)
     DDRC = 0xFF;
     DDRD |= (1 << LCD_E) | (1 << LCD_RS);
     _delay_ms(100);
-    lcdCmd(0x30); //метода
+
+    lcdCmd(0x30);
     _delay_ms(5);
     lcdCmd(0x30);
-    lcdCmd(0x30); //
-    
-    lcdCmd(0x38); // восьмибитная шина 2 строки
-    lcdCmd(0x0E); // включить дисплей без мигания символа
-    lcdCmd(0x06); // перемещение курсора
-    lcdCmd(0x01); // очистка и в начало
+    lcdCmd(0x30);
+    lcdCmd(0x38);
+    lcdCmd(0x0E);
+    lcdCmd(0x06);
+    lcdCmd(0x01);
 }
 
 void keyboardInit(void)
 {
-    PORTA |= 0x0F;  // В покое все строки имеют уровень 1
-    DDRA  |= 0x0F;
-    DDRD  &= ~0x07;
-    PORTD |= 0x07;  // Подтяжка входов PD0..PD2 к единице
-    _delay_us(10);
+    // Подключение клавиатуры по методичке.
+    DDRA &= ~0x0F;
+    PORTA &= ~0x0F;
+    PORTD &= ~0x07;
+    DDRD |= 0x07;
 
-    // INT0, INT1 и INT2 по спадающему фронту
-    EICRA = (1 << ISC01) | (1 << ISC11) | (1 << ISC21);
-    EIFR  = (1 << INTF0) | (1 << INTF1) | (1 << INTF2);
-    EIMSK = (1 << INT0) | (1 << INT1) | (1 << INT2);
+    // INT0..INT2 по нарастающему фронту.
+    EICRA = (1 << ISC01) | (1 << ISC00)
+          | (1 << ISC11) | (1 << ISC10)
+          | (1 << ISC21) | (1 << ISC20);
+    EIFR = 0x07;
+    EIMSK = 0x07;
 
-    // Таймер 0: 5 мс на строку, полный проход за 20 мс.
+    // Прерывание таймера каждые 5 мс.
     OCR0 = 215;
     TCCR0 = (1 << WGM01) | (1 << CS02) | (1 << CS01);
     TIMSK = (1 << OCIE0);
@@ -89,69 +90,79 @@ void displayKey(char key)
 
 void printKey(void)
 {
-    if (seen || (PIND & (1 << col))) return;
-    seen = 1;
-    char key = keyMap[row][col];
-
-    // Принимаем клавишу после двух проходов подряд.
-    if (previous != key) {
-        previous = key;
-        return;
-    }
-
-    pressed = 1;
-    EIMSK = 0;  // До отпускания остаёмся на этой строке
-    if (key == '#') holdCnt = 4;  // Уже прошло 20 мс
-    else displayKey(key);
+    PORTD &= ~0x07;
+    displayKey(keyMap[row][col]);
 }
 
-ISR(INT0_vect) { 
-    col = 0; 
-    printKey(); 
-}
-
-ISR(INT1_vect) { 
-    col = 1; 
-    printKey(); 
-}
-
-ISR(INT2_vect) { 
-    col = 2; 
-    printKey(); 
-}
+ISR(INT0_vect) { col = 0; printKey(); }
+ISR(INT1_vect) { col = 1; printKey(); }
+ISR(INT2_vect) { col = 2; printKey(); }
 
 ISR(TIMER0_COMP_vect)
 {
-    if (!pressed) {
-        if (!seen && previous == keyMap[row][col]) previous = 0;
-    } else if (PIND & (1 << col)) {
-        // Три проверки отпускания подряд.
-        if (++released < 3) 
-            return;
-        
-        if (holdCnt && holdCnt < HOLD_TICKS) 
-            displayKey('#');
-        
-        pressed = released = holdCnt = previous = 0;
-        EIFR = 0x07;
-        EIMSK = 0x07;
-        } 
-        
-        else {
-            released = 0;
-            if (holdCnt && holdCnt < HOLD_TICKS) {
-                holdCnt++;
-                if (holdCnt == HOLD_TICKS) {
-                    lcdCmd(0x01);
-                    charCount = 0;
-                }
+    char key = 0;
+    uint8_t r, c, foundRow = 0, foundCol = 0;
+
+    // Сканируем столбцы, временно запрещая внешние прерывания.
+    EIMSK = 0;
+
+    for (c = 0; c < 3 && !key; c++) {
+        PORTD = (PORTD & ~0x07) | (1 << c);
+        _delay_us(5);
+        for (r = 0; r < 4; r++) {
+            if (PINA & (1 << r)) {
+                key = keyMap[r][c];
+                foundRow = r;
+                foundCol = c;
+                break;
             }
-            return;
+        }
     }
 
-    seen = 0;
-    row = (row + 1) % 4;
-    PORTA = (PORTA | 0x0F) & ~(1 << row);
+    PORTD &= ~0x07;
+    _delay_us(5);
+    EIFR = 0x07;
+    EIMSK = 0x07;
+
+    // Подтверждение состояния в трёх опросах (10 мс).
+    if (key != previous) {
+        previous = key;
+        debounce = 0;
+        return;
+    }
+    if (debounce < 2) {
+        debounce++;
+        if (debounce < 2) return;
+    }
+
+    if (pressed == '#') {
+        if (key == '#') {
+            if (holdCnt < HOLD_TICKS && ++holdCnt == HOLD_TICKS) {
+                lcdCmd(0x01);
+                charCount = 0;
+            }
+            return;
+        }
+        // Короткое нажатие '#' выводим при отпускании.
+        pressed = 0;
+        if (holdCnt < HOLD_TICKS) {
+            row = 3;
+            col = 0;
+            PORTD |= (1 << col);
+        }
+        return;
+    }
+
+    if (key != pressed) {
+        pressed = key;
+        if (key == '#') {
+            holdCnt = 2;  // 10 мс уже прошло при подтверждении
+        } else if (key) {
+            row = foundRow;
+            col = foundCol;
+            PORTD |= (1 << col);  // Импульс вызывает INT0, INT1 или INT2
+        }
+    }
 }
 
 int main(void)
