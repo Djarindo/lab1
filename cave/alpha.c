@@ -6,7 +6,7 @@
 
 #define LCD_RS 7
 #define LCD_E  6
-#define HOLD_TICKS 200   // 200 * 5 мс = 1 с
+#define HOLD_TICKS 400   // 400 * 2.5 мс = 1 с
 
 // Столбцы идут в порядке PD0, PD1, PD2.
 const char keyMap[4][3] = {
@@ -18,7 +18,8 @@ const char keyMap[4][3] = {
 
 volatile uint8_t charCount;
 char previous, pressed;
-uint8_t debounce, holdCnt;
+uint16_t holdCnt;
+uint8_t debounce;
 
 void lcdCmd(uint8_t cmd)
 {
@@ -58,14 +59,14 @@ void lcdInit(void)
 
 void keyboardInit(void)
 {
-    // Строки PA0..PA3 на вход, столбцы PD0..PD2 на выход
-    DDRA &= ~0x0F;
-    PORTA &= ~0x0F;
-    PORTD &= ~0x07;
-    DDRD |= 0x07;
+    // Строки PA0..PA3 на выход (в покое '1'), столбцы PD0..PD2 на вход с подтяжкой к '+5В'
+    PORTA |= 0x0F;
+    DDRA  |= 0x0F;
+    DDRD  &= ~0x07;
+    PORTD |= 0x07;
 
-    // Прерывание Таймера 0 каждые 5 мс (режим CTC, предделитель 256)
-    OCR0 = 215;
+    // Прерывание Таймера 0 каждые 2.5 мс (режим CTC, предделитель 256)
+    OCR0 = 107;
     TCCR0 = (1 << WGM01) | (1 << CS02) | (1 << CS01);
     TIMSK = (1 << OCIE0);
 }
@@ -85,31 +86,35 @@ ISR(TIMER0_COMP_vect)
 {
     char key = 0;
 
-    // Сканируем 3 столбца (PD0..PD2) и считываем 4 строки (PA0..PA3)
-    for (uint8_t c = 0; c < 3 && !key; c++) {
-        PORTD = (PORTD & ~0x07) | (1 << c);
+    // 1. Сканирование матрицы "бегущим нулём"
+    for (uint8_t r = 0; r < 4 && !key; r++) {
+        PORTA = (PORTA | 0x0F) & ~(1 << r);
         _delay_us(5);
-        for (uint8_t r = 0; r < 4; r++) {
-            if (PINA & (1 << r)) {
-                key = keyMap[r][c];
-                break;
+
+        uint8_t cols = (~PIND) & 0x07;
+        if (cols) {
+            for (uint8_t c = 0; c < 3; c++) {
+                if (cols & (1 << c)) {
+                    key = keyMap[r][c];
+                    break;
+                }
             }
         }
     }
-    PORTD &= ~0x07;
+    PORTA |= 0x0F;
 
-    // Подтверждение состояния в трёх опросах подряд (10 мс антидребезга)
+    // 2. Подавление дребезга (10 мс = 4 интервала по 2.5 мс)
     if (key != previous) {
         previous = key;
         debounce = 0;
         return;
     }
-    if (debounce < 2) {
+    if (debounce < 4) {
         debounce++;
         return;
     }
 
-    // Обработка удержания и отпускания '*'
+    // 3. Обработка длительного удержания и отпускания '*'
     if (pressed == '*') {
         if (key == '*') {
             if (holdCnt < HOLD_TICKS && ++holdCnt == HOLD_TICKS) {
@@ -118,7 +123,6 @@ ISR(TIMER0_COMP_vect)
             }
             return;
         }
-        // Короткое нажатие '*' выводим при отпускании
         pressed = 0;
         if (holdCnt < HOLD_TICKS) {
             displayKey('*');
@@ -126,11 +130,11 @@ ISR(TIMER0_COMP_vect)
         return;
     }
 
-    // Фиксация нового нажатия
+    // 4. Фиксация нового нажатия
     if (key != pressed) {
         pressed = key;
         if (key == '*') {
-            holdCnt = 2;  // 10 мс уже прошло при антидребезге
+            holdCnt = 4; // 10 мс уже прошло при антидребезге
         } else if (key) {
             displayKey(key);
         }
